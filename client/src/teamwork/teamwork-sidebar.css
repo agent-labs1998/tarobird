@@ -1,3 +1,17 @@
+.agent-bus-saved-icon.teamwork-sidebar-icon {
+  color: color-mix(in srgb, #7061f5 72%, var(--text));
+  background: color-mix(in srgb, #786af6 12%, var(--bg));
+}
+
+.teamwork-sidebar-icon circle {
+  fill: currentColor;
+  stroke: currentColor;
+}
+
+.teamwork-sidebar-icon circle:first-child {
+  color: color-mix(in srgb, #318cff 74%, var(--text));
+}
+
 .teamwork-sidebar-detail {
   display: flex;
   align-items: baseline;

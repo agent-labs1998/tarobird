@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from "react";
-import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, CircleHelp, ExternalLink, Link2Off, Pencil, Plus, Trash2, Workflow } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, CircleHelp, ExternalLink, Link2Off, Pencil, Plus, Trash2 } from "lucide-react";
 import type { TeamworkTriggerMode, TeamworkWorkflow } from "../../../src/client-protocol/teamwork.js";
 import { CreationDialog } from "../CreationDialog.js";
 import { DesktopMenu } from "../DesktopMenu.js";
@@ -19,6 +19,7 @@ import {
   type TeamworkStorageTarget,
 } from "./storage.js";
 import { teamworkRuntime } from "./runtime-manager.js";
+import { TeamworkFlowGlyph } from "./TeamworkEntryIcon.js";
 import { TeamworkErrorBoundary } from "./TeamworkErrorBoundary.js";
 import "../conversation-folders.css";
 import "../agent-bus.css";
@@ -205,7 +206,7 @@ function TeamworkWorkflowRow({
       onContextMenu={onContextMenu}
       onKeyDown={onKeyDown}
     >
-      <span className="agent-bus-saved-icon"><Workflow size={17} aria-hidden="true" /></span>
+      <span className="agent-bus-saved-icon teamwork-sidebar-icon"><TeamworkFlowGlyph size={20} /></span>
       <span className="agent-bus-saved-copy">
         <strong>{item.name}</strong>
         <small className="teamwork-sidebar-detail" title={hostName ? `${hostName} · ${description}` : description}>
