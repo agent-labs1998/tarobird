@@ -197,7 +197,8 @@ for (const phone of [false, true]) {
         await expect(bRow).toBeVisible();
         await reply("lead", reviewA.line_message_id, "[progress] 暂挂文案验收。");
         const parked = work.getByRole("button", { name: /起草发布说明.*已报告进度/ });
-        await expect(parked).toBeVisible();
+        // The next poll starts five seconds after the previous read finishes.
+        await expect(parked).toBeVisible({ timeout: 12_000 });
         await reply("lead", (await latest(b!.id)).line_message_id, "[revise] 增加错误密码的测试。");
         await expect(work.getByRole("button", { name: /检查登录.*待返工/ })).toBeVisible({ timeout: 12_000 });
         await reply("tester", (await latest(b!.id)).line_message_id, "错误密码会按预期显示提醒。");
