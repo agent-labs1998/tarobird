@@ -35,7 +35,8 @@ import { anySignal, timeoutSignal } from "../abort-signals.js";
 import type { HubConnection } from "../connection.js";
 import { networkCanonical } from "../../../src/client-protocol/private-network.js";
 import type { SignedBotPassport } from "../../../src/client-protocol/bot-messages.js";
-import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
+import { teamworkParticipantId } from "../../../src/client-protocol/teamwork-participant.js";
+import { TEAMWORK_HANDOFF_ATTACHMENT_LIMIT, teamworkTransferBatches, type TeamworkHandoffIntent } from "../../../src/client-protocol/teamwork-handoff.js";
 import { TEAMWORK_BACKGROUND_CAPABILITY } from "../../../src/client-protocol/teamwork-turn.js";
 import { t } from "../i18n.js";
 import { uploadFile } from "../files.js";
@@ -210,6 +211,10 @@ function extractMessageArtifacts(messages: readonly Message[], hostPublicKey: st
   return out;
 }
 
+function uniqueArtifacts(artifacts: readonly TeamworkArtifactRef[]) {
+  return new Map(artifacts.map(art => [JSON.stringify([art.hostPublicKey, art.id]), art]));
+}
+
 /** Recover an exact completed turn's files, including on devices without its local history. */
 async function readRetryArtifacts(
   connection: HubConnection,
@@ -218,6 +223,7 @@ async function readRetryArtifacts(
   hostPublicKey: string,
   replyId: string,
   signal: AbortSignal,
+  requireHistory: boolean,
 ): Promise<TeamworkArtifactRef[]> {
   const belongsToBot = (message: Message) => message.conversationId === conversationId &&
     message.authorType === "bot" && message.authorId === botId && message.status === "complete" && !isQuestionFormMessage(message);
@@ -226,7 +232,9 @@ async function readRetryArtifacts(
     const boundTo = teamworkConfirmationSources(message.blocks);
     return sources.every(id => boundTo.includes(id));
   };
-  const cached = await connection.cache.messages(conversationId).catch(() => []);
+  // A partial cache can contain the parent and final text but omit a sibling
+  // file message. For a participant retry, page back to the original input.
+  const cached = requireHistory ? [] : await connection.cache.messages(conversationId).catch(() => []);
   const cachedReply = cached.find(message => message.id === replyId && belongsToBot(message));
   const cachedFiles = cachedReply ? teamworkConfirmedFiles(cachedReply.blocks) : [];
   if (cachedReply && cachedFiles.every(id => cached.some(m => m.id === id && belongsToBot(m) && m.replyTo === cachedReply.replyTo)) &&
@@ -267,8 +275,8 @@ async function readRetryArtifacts(
           filesByInput.set(message.replyTo, batches);
         }
       }
-      if (anchor && !anchor.replyTo) return anchor.files;
-      if (anchor?.replyTo && (inputs.has(anchor.replyTo) || !page.nextBefore)) {
+      if (anchor && !anchor.replyTo && !requireHistory) return anchor.files;
+      if (anchor?.replyTo && (inputs.has(anchor.replyTo) || (!requireHistory && !page.nextBefore))) {
         // Host history is newest-first. Restore the reply order seen on a live turn.
         const { sources, fileIds } = anchor;
         const batches = filesByInput.get(anchor.replyTo) ?? [];
@@ -432,6 +440,34 @@ function inputSentElsewhere(clientMsgId: string | undefined, node: TeamworkNode)
   if (!sent) return false;
   if (sent[2] !== inputTargetDigest(node.hostPublicKey, node.botId)) return true;
   return !!node.conversationId && sent[3] !== inputTargetDigest(node.conversationId);
+}
+
+const LEGACY_PARTICIPANT_FILE_LIMIT = 16;
+
+// Older participants persisted a deterministic input reservation before
+// checking the file count. Never infer non-delivery from an empty cache,
+// an inactive Bot, or an arbitrary error string.
+async function rejectedBeforeDispatch(run: TeamworkRun, node: TeamworkNode, connection: HubConnection | undefined, signal: AbortSignal) {
+  const prior = run.nodeStates[node.id];
+  const clientMsgId = prior?.lastInputClientMsgId;
+  if (!connection || !node.conversationId || !clientMsgId || prior?.status !== "failed" ||
+    prior.error !== "teamwork_attachment_limit_exceeded" || prior.lastInputMessageId || prior.pendingApproval ||
+    !teamworkParticipantId.safeParse(run.id).success) return false;
+  const request = queueRequest([signal], 6_000);
+  try {
+    const key = JSON.stringify([run.id, node.id, prior.roundsCompleted + 1]);
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    if (clientMsgId !== "twmsg_" + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("")) return false;
+    const params = new URLSearchParams({ conversationId: node.conversationId, botId: node.botId, clientMsgId, receiptOnly: "1" });
+    const result = await request.wait(connection.http<{ received?: unknown }>(
+      `/api/teamworks/input-status?${params}`, { signal: request.signal }));
+    return result.received === false;
+  } catch {
+    signal.throwIfAborted();
+    return false;
+  } finally {
+    request.dispose();
+  }
 }
 
 export interface TeamworkOrchestratorCallbacks {
@@ -697,44 +733,47 @@ export class TeamworkOrchestrator {
     if (artifacts.length === 0) return [];
     const connection = targetHost.connection;
     if (!connection) throw new Error("teamwork_target_offline");
-    const files = new Map(artifacts.map(art => [JSON.stringify([art.hostPublicKey, art.id]), art]));
+    const files = uniqueArtifacts(artifacts);
     if (files.size > limit) throw new Error(t("此交接最多可发送 {0} 个附件（当前有 {1} 个）。", limit, files.size));
 
     const resolved: string[] = [];
-    for (const art of files.values()) {
-      signal.throwIfAborted();
-      if (art.hostPublicKey === targetHost.host.publicKey && art.conversationId === targetConversationId) {
-        resolved.push(art.id);
-        continue;
-      }
-      const label = art.name.slice(0, 200);
-      const sourceHost = callbacks.getHosts().find(h => h.host.publicKey === art.hostPublicKey);
-      if (!sourceHost?.connection || sourceHost.blocked || sourceHost.connection.state.status !== "online") {
-        throw new Error(t("来源主机离线，无法复制附件：{0}", label));
-      }
-      const downloaded = await sourceHost.connection.file(art.id, { signal }).catch(cause => {
+    for (const batch of teamworkTransferBatches([...files.values()])) {
+      await beforeUpload();
+      for (const art of batch) {
         signal.throwIfAborted();
-        throw new Error(t("附件下载失败") + ": " + label, { cause });
-      });
-      try {
-        const blob = downloaded.blob;
-        // Same-conversation references above need no upload. New uploads use
-        // the shared file API, which cannot create a zero-byte attachment.
-        if (blob.size === 0) throw new Error(t("上传接口不支持复制空文件：{0}", label));
-        const mime = blob.type || art.mime || "application/octet-stream";
-        const name = art.mime.startsWith("image/") ? imageExportFilename(art.name, mime) : art.name;
-        const file = new File([blob], name, { type: mime });
-        await beforeUpload();
-        const uploadedId = await uploadFile(connection, targetConversationId, file, () => {}, { signal }).catch(cause => {
+        if (art.hostPublicKey === targetHost.host.publicKey && art.conversationId === targetConversationId) {
+          resolved.push(art.id);
+          continue;
+        }
+        const label = art.name.slice(0, 200);
+        const sourceHost = callbacks.getHosts().find(h => h.host.publicKey === art.hostPublicKey);
+        if (!sourceHost?.connection || sourceHost.blocked || sourceHost.connection.state.status !== "online") {
+          throw new Error(t("来源主机离线，无法复制附件：{0}", label));
+        }
+        const downloaded = await sourceHost.connection.file(art.id, { signal }).catch(cause => {
           signal.throwIfAborted();
-          throw new Error(t("附件上传失败：{0}", label), { cause });
+          throw new Error(t("附件下载失败") + ": " + label, { cause });
         });
-        resolved.push(uploadedId);
-      } finally {
         try {
-          await downloaded.dispose();
-        } catch {
-          console.warn("teamwork_attachment_cleanup_failed");
+          const blob = downloaded.blob;
+          // Same-conversation references above need no upload. New uploads use
+          // the shared file API, which cannot create a zero-byte attachment.
+          if (blob.size === 0) throw new Error(t("上传接口不支持复制空文件：{0}", label));
+          const mime = blob.type || art.mime || "application/octet-stream";
+          const name = art.mime.startsWith("image/") ? imageExportFilename(art.name, mime) : art.name;
+          const file = new File([blob], name, { type: mime });
+          await beforeUpload();
+          const uploadedId = await uploadFile(connection, targetConversationId, file, () => {}, { signal }).catch(cause => {
+            signal.throwIfAborted();
+            throw new Error(t("附件上传失败：{0}", label), { cause });
+          });
+          resolved.push(uploadedId);
+        } finally {
+          try {
+            await downloaded.dispose();
+          } catch {
+            console.warn("teamwork_attachment_cleanup_failed");
+          }
         }
       }
     }
@@ -1840,7 +1879,8 @@ export class TeamworkOrchestrator {
       const host = this.findHost(input.callbacks.getHosts(), fromNode);
       const connection = host?.connection;
       if (!connection || !fromNode.conversationId) throw new Error("teamwork_retry_source_reply_unavailable");
-      return readRetryArtifacts(connection, fromNode.conversationId, fromNode.botId, fromNode.hostPublicKey, msgId, retryController.signal);
+      return readRetryArtifacts(connection, fromNode.conversationId, fromNode.botId, fromNode.hostPublicKey, msgId,
+        retryController.signal, teamworkParticipantId.safeParse(input.run.id).success);
     };
 
     const visitedInRetry = new Set<string>();
@@ -1868,6 +1908,7 @@ export class TeamworkOrchestrator {
         !inputSentElsewhere(previous.lastInputClientMsgId, targetNode) &&
         (previous.lastInputClientMsgId || previous.lastInputMessageId || previous.error === "node_reply_timeout" ||
           (input.run.snapshotSequence === undefined && previous.startedAt !== undefined));
+      let reservedOnly = false;
       if (priorTurnMayStillRun) {
         const host = this.findHost(input.callbacks.getHosts(), targetNode);
         const conn = host?.connection;
@@ -1907,7 +1948,10 @@ export class TeamworkOrchestrator {
             lookup.dispose();
           }
         }
-        if (active || !terminal || backgroundUnconfirmed) {
+        if (!previousInput && host?.host.publicKey === targetNode.hostPublicKey && !host.blocked && conn?.state.status === "online") {
+          reservedOnly = await rejectedBeforeDispatch(input.run, targetNode, conn, retryController.signal);
+        }
+        if (!reservedOnly && (active || !terminal || backgroundUnconfirmed)) {
           if (targetNodeId === input.nodeId) throw new Error("teamwork_previous_turn_unconfirmed");
           return;
         }
@@ -1942,6 +1986,11 @@ export class TeamworkOrchestrator {
         });
 
       retryController.signal.throwIfAborted();
+      // This exact rejection proves there were more than 16 distinct files.
+      // Refuse a truncated or unavailable history before claiming the retry.
+      if (reservedOnly && uniqueArtifacts(upstreamArtifacts).size <= LEGACY_PARTICIPANT_FILE_LIMIT) {
+        throw new Error("teamwork_retry_source_reply_unavailable");
+      }
       if (targetNodeId === input.nodeId) {
         const approved = await input.admit?.(input.run, input.nodeId);
         retryController.signal.throwIfAborted();

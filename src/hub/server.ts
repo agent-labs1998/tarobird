@@ -5233,9 +5233,21 @@ export class HubServer {
       }
       if (req.method === "GET" && route === "/api/teamworks/input-status") {
         await requireOwner();
-        const { conversationId, botId, clientMsgId } = z.object({
-          conversationId: idSchema, botId: idSchema, clientMsgId: idSchema,
+        const { conversationId, botId, clientMsgId, receiptOnly } = z.object({
+          conversationId: idSchema, botId: idSchema, clientMsgId: idSchema, receiptOnly: z.literal("1").optional(),
         }).strict().parse(Object.fromEntries(url.searchParams));
+        // An inactive turn can still have executed. Only an explicit absence
+        // of the owner's input (including deleted messages) can clear a reservation.
+        if (receiptOnly) {
+          await serial(async () => {
+            await this.store.requireMember(userId, conversationId);
+            const received = await this.store.db.get(
+              "SELECT 1 FROM messages WHERE conversation_id=? AND author_type='user' AND author_id=? AND client_msg_id=?",
+              [conversationId, userId, clientMsgId]);
+            this.json(res, 200, { received: !!received });
+          });
+          return;
+        }
         const input = await serial(async () => {
           await this.store.requireMember(userId, conversationId);
           return this.store.db.get<{ id: string }>(`
