@@ -14,9 +14,9 @@ Watch mode, upstream-assisted questions, retries of failed nodes and launches wi
 
 ## Passing files between steps
 
-The receiving host stages files in batches of 16 and sends one input after all required files arrive. A handoff can include up to 64 distinct attachments, the normal message limit. The older signed Bot messaging route still accepts up to 50 files. Update the receiving host and the App before retrying a handoff rejected by an older host.
+The receiving host stages files in batches of 16 and sends one input after all required files arrive. A handoff can include up to 64 distinct attachments, the normal message limit. The older signed Bot messaging route still accepts up to 50 files. Update both participating hosts and the App before retrying a handoff rejected by an older host.
 
-On a computer, retry the failed step with both hosts connected. Keep the upstream conversation and its file messages available. For an older rejection before delivery, the App checks the original input reservation with the receiving host and reads the source replies from history. A missing receipt lookup or incomplete history blocks recovery. Completed steps stay completed.
+On a computer, retry the failed step with both hosts connected. Keep the upstream conversation and its file messages available. For an older rejection before delivery, the App checks the original input reservation with the receiving host and checks the visible reply count with the source host. A missing receipt lookup or a deleted or hidden reply blocks recovery. Completed steps stay completed.
 
 ## Monitoring and controlling work from a phone
 

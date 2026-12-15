@@ -279,18 +279,28 @@ function legacyFailure(): TeamworkRun {
   };
 }
 
-it.each(["partial", "cold", "missing files", "missing parent", "upload failure"])("recovers only a rejected participant input from split replies (%s)", async scenario => {
+it.each(["partial", "cold", "confirmed", "missing files", "missing parent", "missing card link", "missing batch", "missing proof", "upload failure"])("recovers only a rejected participant input from split replies (%s)", async scenario => {
   const f = fixture({ remote: true });
   const run = legacyFailure();
   const parent: Message = { id: "parent", authorId: "owner", authorType: "user", status: "complete", version: 1,
     conversationId: "source", blocks: [], createdAt: 1 };
-  const first: Message = { ...parent, id: "first", authorId: "bot_a", authorType: "bot", replyTo: parent.id,
+  const confirmed = scenario === "confirmed" || scenario === "missing card link";
+  const card: Message = { ...parent, id: "confirm", authorId: "bot_a", authorType: "bot",
+    replyTo: scenario === "missing card link" ? "other_input" : parent.id,
+    blocks: [{ type: "card", elements: [], extra: { teamworkConfirmation: true } }] };
+  const first: Message = { ...parent, id: "first", authorId: "bot_a", authorType: "bot", replyTo: confirmed ? card.id : parent.id,
     blocks: Array.from({ length: 8 }, (_, i) => fileBlock(i)) };
   const second: Message = { ...first, id: "second", blocks: Array.from({ length: 15 }, (_, i) => fileBlock(i + 8)) };
   const last: Message = { ...first, id: "final", blocks: [{ type: "text", text: "Ready" }] };
   if (scenario === "partial") f.messages.source = [parent, second, last];
   f.source.http.mockImplementation(async route => {
     if (route === "/api/teamworks/attest") return {};
+    if (route.startsWith("/api/teamworks/reply-status?")) {
+      if (scenario === "missing proof") return {};
+      return { complete: scenario !== "missing batch" };
+    }
+    if (confirmed && route.endsWith("?before=second")) return { messages: [first, card], nextBefore: card.id };
+    if (confirmed && route.endsWith("?before=confirm")) return { messages: [parent] };
     if (route.endsWith("?before=second")) return { messages: scenario === "missing files" ? [parent] : scenario === "missing parent" ? [first] : [first, parent] };
     return { messages: [{ ...first, id: "unrelated", replyTo: "other", blocks: [fileBlock(100)] }, last, second], nextBefore: "second" };
   });
@@ -327,6 +337,7 @@ it.each(["partial", "cold", "missing files", "missing parent", "upload failure"]
     await vi.advanceTimersByTimeAsync(1500);
     expect(await outcome).toBe("ok");
     expect(admit).toHaveBeenCalledTimes(1);
+    if (confirmed) expect(f.source.http.mock.calls.some(([r]) => r.endsWith("?before=confirm"))).toBe(true);
     expect(handoffs[0]).toEqual(Array.from({ length: 23 }, (_, i) => "file-" + i));
     expect(run.status).toBe("completed");
   }

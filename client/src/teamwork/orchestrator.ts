@@ -223,7 +223,7 @@ async function readRetryArtifacts(
   hostPublicKey: string,
   replyId: string,
   signal: AbortSignal,
-  requireHistory: boolean,
+  participant?: { inputId?: string; verifyReplies: boolean },
 ): Promise<TeamworkArtifactRef[]> {
   const belongsToBot = (message: Message) => message.conversationId === conversationId &&
     message.authorType === "bot" && message.authorId === botId && message.status === "complete" && !isQuestionFormMessage(message);
@@ -234,7 +234,7 @@ async function readRetryArtifacts(
   };
   // A partial cache can contain the parent and final text but omit a sibling
   // file message. For a participant retry, page back to the original input.
-  const cached = requireHistory ? [] : await connection.cache.messages(conversationId).catch(() => []);
+  const cached = participant ? [] : await connection.cache.messages(conversationId).catch(() => []);
   const cachedReply = cached.find(message => message.id === replyId && belongsToBot(message));
   const cachedFiles = cachedReply ? teamworkConfirmedFiles(cachedReply.blocks) : [];
   if (cachedReply && cachedFiles.every(id => cached.some(m => m.id === id && belongsToBot(m) && m.replyTo === cachedReply.replyTo)) &&
@@ -249,6 +249,19 @@ async function readRetryArtifacts(
   const requestSignal = anySignal([signal, timeoutSignal(20_000)]);
   const filesByInput = new Map<string, { message: Message; files: TeamworkArtifactRef[] }[]>();
   const inputs = new Set<string>();
+  const cardParents = new Map<string, string>();
+  const replyIds = new Map<string, Set<string>>();
+  const reachesInput = (parent: string) => {
+    // A queued continuation replies to the answered card, sometimes through
+    // several confirmations. Trace that Bot's cards back to this exact input.
+    const seen = new Set<string>();
+    while (cardParents.has(parent)) {
+      if (seen.has(parent)) return false;
+      seen.add(parent);
+      parent = cardParents.get(parent)!;
+    }
+    return inputs.has(parent) && (!participant?.inputId || participant.inputId === parent);
+  };
   const cursors = new Set<string>();
   let anchor: { replyTo?: string; files: TeamworkArtifactRef[]; fileIds: string[]; sources: string[] } | undefined;
   let before: string | undefined;
@@ -263,6 +276,16 @@ async function readRetryArtifacts(
       for (const message of page.messages) {
         if (message.conversationId !== conversationId) continue;
         if (message.authorType === "user") inputs.add(message.id);
+        if (participant && message.authorType === "bot" && message.authorId === botId && message.replyTo) {
+          if (message.status === "complete" && message.blocks.some(b => b.type === "card" && isTeamworkConfirmationCard(b))) {
+            cardParents.set(message.id, message.replyTo);
+          }
+          if (participant.verifyReplies) {
+            const ids = replyIds.get(message.replyTo) ?? new Set<string>();
+            ids.add(message.id);
+            replyIds.set(message.replyTo, ids);
+          }
+        }
         if (!belongsToBot(message)) continue;
         const files = extractMessageArtifacts([message], hostPublicKey);
         if (message.id === replyId) anchor = {
@@ -275,8 +298,17 @@ async function readRetryArtifacts(
           filesByInput.set(message.replyTo, batches);
         }
       }
-      if (anchor && !anchor.replyTo && !requireHistory) return anchor.files;
-      if (anchor?.replyTo && (inputs.has(anchor.replyTo) || (!requireHistory && !page.nextBefore))) {
+      if (anchor && !anchor.replyTo && !participant) return anchor.files;
+      if (anchor?.replyTo && (reachesInput(anchor.replyTo) || (!participant && !page.nextBefore))) {
+        if (participant?.verifyReplies) {
+          // Personal history omits deleted messages. A missing earlier batch
+          // can still leave more than 16 files in the remaining replies.
+          const params = new URLSearchParams({ conversationId, botId, replyId, parentId: anchor.replyTo,
+            count: String(replyIds.get(anchor.replyTo)?.size ?? 0) });
+          const proof = await connection.http<{ complete?: unknown }>(
+            `/api/teamworks/reply-status?${params}`, { signal: requestSignal });
+          if (proof.complete !== true) break;
+        }
         // Host history is newest-first. Restore the reply order seen on a live turn.
         const { sources, fileIds } = anchor;
         const batches = filesByInput.get(anchor.replyTo) ?? [];
@@ -1871,7 +1903,7 @@ export class TeamworkOrchestrator {
       });
 
     const retryArtifacts = new Map<string, TeamworkArtifactRef[]>();
-    const collectArtifactsFor = async (fromNode: TeamworkNode): Promise<TeamworkArtifactRef[]> => {
+    const collectArtifactsFor = async (fromNode: TeamworkNode, verifyReplies: boolean): Promise<TeamworkArtifactRef[]> => {
       const retried = retryArtifacts.get(fromNode.id);
       if (retried) return retried;
       const msgId = input.run.nodeStates[fromNode.id]?.lastMessageId;
@@ -1880,7 +1912,8 @@ export class TeamworkOrchestrator {
       const connection = host?.connection;
       if (!connection || !fromNode.conversationId) throw new Error("teamwork_retry_source_reply_unavailable");
       return readRetryArtifacts(connection, fromNode.conversationId, fromNode.botId, fromNode.hostPublicKey, msgId,
-        retryController.signal, teamworkParticipantId.safeParse(input.run.id).success);
+        retryController.signal, teamworkParticipantId.safeParse(input.run.id).success
+          ? { inputId: input.run.nodeStates[fromNode.id]?.lastInputMessageId, verifyReplies } : undefined);
     };
 
     const visitedInRetry = new Set<string>();
@@ -1970,7 +2003,7 @@ export class TeamworkOrchestrator {
         })
         .filter((x): x is NonNullable<typeof x> => !!x);
 
-      const upstreamArtifacts = await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode)))
+      const upstreamArtifacts = await Promise.all(upstreamInputs.map(u => collectArtifactsFor(u.fromNode, reservedOnly)))
         .then(inputs => inputs.flat(), cause => {
           if (started && !retryController.signal.aborted) {
             // This join never sent a turn. Give it its own retry entry without

@@ -330,7 +330,7 @@ it.each([false, true])("stages a split 23-file return before a single downstream
   expect(await inputs(1)).toHaveLength(1);
 }, 35_000);
 
-it("retries a legacy 23-file failure through the signed App routes without rerunning either producer", async () => {
+it.each([false, true])("retries a legacy 23-file failure through the signed App routes without rerunning either producer (hidden batch: %s)", async hidden => {
   const { a, b, act, latest, inputs, reply, request } = await setup();
   // Recreate the rejected input without starting its Bot. Preserve the exact
   // historical reservation and use real source messages and attachments.
@@ -338,7 +338,7 @@ it("retries a legacy 23-file failure through the signed App routes without rerun
   await act(b, "prepare");
   await act(a, "start");
   await reply(0, "Start");
-  await reply(1, "Return the two batches", 23);
+  await reply(1, "Return the two batches", hidden ? 26 : 23);
   await expect.poll(async () => (await latest())?.status, { timeout: 12_000 }).toBe("failed");
   copy.mockRestore();
   const run = (await latest())!;
@@ -375,6 +375,20 @@ it("retries a legacy 23-file failure through the signed App routes without rerun
   const orchestrator = new TeamworkOrchestrator();
   const callbacks = { getHosts: () => paired, onRunUpdate: () => {}, onNodeConversationBound: () => {} };
   try {
+    if (hidden) {
+      // Hiding 8 files leaves 18. The old limit alone cannot prove completeness.
+      const source = run.nodeStates.node_1!;
+      const batch = await b.store.db.get<{ id: string }>(
+        "SELECT id FROM messages WHERE reply_to=? AND author_type='bot' AND id!=?", [source.lastInputMessageId!, source.lastMessageId!]);
+      await b.store.deleteMessages("owner", request.config.nodes[1]!.conversationId!, { messageIds: [batch!.id] });
+      const admit = vi.fn(async () => undefined);
+      await expect(orchestrator.retryNode({ workflow: request.config, run, nodeId: "node_2", callbacks, admit }))
+        .rejects.toThrow("teamwork_retry_source_reply_unavailable");
+      expect(routes).toContain("/api/teamworks/reply-status");
+      expect(admit).not.toHaveBeenCalled();
+      expect(await inputs(2)).toHaveLength(0);
+      return;
+    }
     await Promise.all([
       orchestrator.retryNode({ workflow: request.config, run, nodeId: "node_2", callbacks }),
       reply(2, "All received"),

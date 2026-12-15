@@ -187,6 +187,12 @@ it("distinguishes the exact App Teamwork input's execution, queue, cancellation 
     const receipt = (clientMsgId: string, token = ownerLogin.token) =>
       fetch(`${hub.url}/api/teamworks/input-status?${new URLSearchParams({ clientMsgId, conversationId: chat.id, botId: "alpha", receiptOnly: "1" })}`,
         { headers: { Authorization: `Bearer ${token}` } });
+    const replies = (token: string) =>
+      fetch(`${hub.url}/api/teamworks/reply-status?${new URLSearchParams({
+        conversationId: chat.id, botId: "alpha", parentId: "absent_parent", replyId: "absent_reply", count: "1",
+      })}`, { headers: { Authorization: `Bearer ${token}` } });
+    expect((await replies(memberLogin.token)).status).toBe(403);
+    expect(await (await replies(ownerLogin.token)).json()).toEqual({ complete: false });
     expect(await (await receipt("render_first")).json()).toEqual({ received: false });
     expect((await receipt("render_first", memberLogin.token)).status).toBe(403);
     expect((await dispatch("render_first")).status).toBe(200);
